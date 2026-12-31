@@ -116,6 +116,12 @@ jobs:
 
       - run: scripts/env_s3 build/release/test/unittest '*/test/sql/cloud/s3_local/*'
 
+      - name: Run offline S3 secret refresh tests
+        run: |
+          eval "$(scripts/refresh_test/start_stub.sh)"
+          trap 'kill "$DELTA_REFRESH_STUB_PID" 2>/dev/null || true; rm -rf "$DELTA_REFRESH_STATE_DIR"' EXIT
+          build/release/test/unittest test/sql/cloud/s3_secret_refresh_offline.test
+
   generated-tests-linux:
     name: Generated Tests (Linux)
     runs-on: ${{ github.repository_owner == 'duckdb' && 'namespace-profile-linux-x64' || 'ubuntu-latest' }}

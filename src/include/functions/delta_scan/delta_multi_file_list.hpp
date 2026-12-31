@@ -22,9 +22,28 @@
 
 namespace duckdb {
 
+//! Credential material extracted from the matched DuckDB secret for an engine, used to detect
+//! whether a refresh produced new credentials before retrying a failed kernel call.
+struct DeltaSecretCredentials {
+	string key_id;
+	string secret;
+	string session_token;
+	string bearer_token;
+
+	bool operator==(const DeltaSecretCredentials &other) const {
+		return key_id == other.key_id && secret == other.secret && session_token == other.session_token &&
+		       bearer_token == other.bearer_token;
+	}
+	bool operator!=(const DeltaSecretCredentials &other) const {
+		return !(*this == other);
+	}
+};
+
 //! Builds a kernel engine for a table path, applying the DuckDB secret matching that path. Callable
 //! before any snapshot exists, which is what the CREATE TABLE path needs.
-KernelExternEngine CreateDeltaEngine(ClientContext &context, const string &path);
+KernelExternEngine CreateDeltaEngine(ClientContext &context, const string &path,
+                                     optional_ptr<DeltaSecretCredentials> out_credentials = nullptr,
+                                     bool allow_proactive_refresh = true);
 
 struct DeltaFileMetaData {
 	DeltaFileMetaData() {};
@@ -200,6 +219,7 @@ public: // TODO: clean up
 	}
 
 	mutable KernelExternEngine extern_engine;
+	mutable DeltaSecretCredentials engine_credentials;
 	mutable shared_ptr<SharedKernelSnapshot> snapshot;
 
 	mutable unique_ptr<DeltaLogPathArray> delta_log_path;
