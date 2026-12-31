@@ -8,6 +8,7 @@
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/operator/multiply.hpp"
 #include "duckdb/common/types/interval.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -71,7 +72,162 @@ static string parseFromConnectionString(const string &connectionString, const st
 	return "";
 }
 
-static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const string &path) {
+// Proactive refresh margin before a secret's stored expiration_epoch_ms.
+static constexpr int64_t SECRET_PROACTIVE_REFRESH_MARGIN_MS = 60 * 1000;
+
+// Serialize secret refresh across concurrent Delta scans to avoid duplicate
+// credential_process executions and secret-catalog write conflicts.
+static mutex delta_secret_refresh_mutex;
+
+static bool CredentialRefreshEnabled(ClientContext &context) {
+	Value value;
+	if (context.TryGetCurrentSetting("httpfs_enable_credential_refresh", value)) {
+		return value.GetValue<bool>();
+	}
+	return true;
+}
+
+static string SecretTypeForPath(const string &path) {
+	if (StringUtil::StartsWith(path, "s3://")) {
+		return "s3";
+	}
+	if (StringUtil::StartsWith(path, "gcs://") || StringUtil::StartsWith(path, "gs://")) {
+		return "gcs";
+	}
+	if (StringUtil::StartsWith(path, "r2://")) {
+		return "r2";
+	}
+	if (StringUtil::StartsWith(path, "azure://") || StringUtil::StartsWith(path, "abfss://") ||
+	    StringUtil::StartsWith(path, "az://") || StringUtil::StartsWith(path, "abfs://")) {
+		return "azure";
+	}
+	return "";
+}
+
+static DeltaSecretCredentials ExtractSecretCredentials(const KeyValueSecret &kv_secret) {
+	DeltaSecretCredentials creds;
+	Value value;
+	if (kv_secret.TryGetValue("key_id", value) && !value.IsNull()) {
+		creds.key_id = value.ToString();
+	}
+	if (kv_secret.TryGetValue("secret", value) && !value.IsNull()) {
+		creds.secret = value.ToString();
+	}
+	if (kv_secret.TryGetValue("session_token", value) && !value.IsNull()) {
+		creds.session_token = value.ToString();
+	}
+	if (kv_secret.TryGetValue("bearer_token", value) && !value.IsNull()) {
+		creds.bearer_token = value.ToString();
+	}
+	return creds;
+}
+
+static bool IsSecretExpiringSoon(const KeyValueSecret &kv_secret) {
+	Value exp_val;
+	if (!kv_secret.TryGetValue("expiration_epoch_ms", exp_val) || exp_val.IsNull()) {
+		return false;
+	}
+	int64_t expiration_epoch_ms;
+	try {
+		expiration_epoch_ms = exp_val.GetValue<int64_t>();
+	} catch (std::exception &) {
+		return false;
+	}
+	if (expiration_epoch_ms <= 0) {
+		return false;
+	}
+	auto now_epoch_ms = Timestamp::GetEpochMs(Timestamp::GetCurrentTimestamp());
+	return now_epoch_ms + SECRET_PROACTIVE_REFRESH_MARGIN_MS >= expiration_epoch_ms;
+}
+
+static bool IsDeltaAuthRefreshError(const string &error_message) {
+	if (error_message.find("ObjectStoreError") == string::npos) {
+		return false;
+	}
+	// S3 returns HTTP 400 with an XML error code for expired/invalid STS tokens.
+	if (error_message.find("ExpiredToken") != string::npos || error_message.find("InvalidToken") != string::npos ||
+	    error_message.find("TokenRefreshRequired") != string::npos) {
+		return true;
+	}
+	// 401/403 responses from S3, GCS, R2, or Azure object_store backends.
+	if (error_message.find("status code: 401") != string::npos ||
+	    error_message.find("status code: 403") != string::npos ||
+	    error_message.find("Unauthenticated") != string::npos ||
+	    error_message.find("Permission denied") != string::npos ||
+	    error_message.find("lacked the necessary privileges") != string::npos) {
+		return true;
+	}
+	return false;
+}
+
+static unique_ptr<SecretEntry> TryRefreshSecretEntry(ClientContext &context, const SecretEntry &secret_entry) {
+	const auto &kv_secret = dynamic_cast<const KeyValueSecret &>(*secret_entry.secret);
+	Value refresh_info;
+	if (!kv_secret.TryGetValue("refresh_info", refresh_info) || refresh_info.IsNull() ||
+	    refresh_info.type().id() != LogicalTypeId::STRUCT) {
+		return nullptr;
+	}
+
+	CreateSecretInput refresh_input;
+	refresh_input.on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
+	refresh_input.persist_type = secret_entry.persist_type;
+	refresh_input.type = kv_secret.GetType();
+	refresh_input.name = kv_secret.GetName();
+	refresh_input.provider = Identifier(kv_secret.GetProvider());
+	if (refresh_input.persist_type != SecretPersistType::TRANSACTION) {
+		refresh_input.storage_type = Identifier(secret_entry.storage_mode);
+	}
+	refresh_input.scope = kv_secret.GetScope();
+
+	auto child_count = StructType::GetChildCount(refresh_info.type());
+	const auto &children = StructValue::GetChildren(refresh_info);
+	D_ASSERT(children.size() == child_count);
+	for (idx_t i = 0; i < child_count; i++) {
+		auto &key = StructType::GetChildName(refresh_info.type(), i);
+		refresh_input.options[key.GetIdentifierName()] = children[i];
+	}
+
+	auto &secret_manager = SecretManager::Get(context);
+	return secret_manager.CreateSecret(context, refresh_input);
+}
+
+//! Refreshes the DuckDB secret matching `path` when its credentials failed auth.
+//! Returns true only if the secret in SecretManager now carries different credentials
+//! than `previous_creds` (either refreshed by another thread or by this call).
+static bool TryRefreshDeltaSecret(ClientContext &context, const string &path,
+                                  const DeltaSecretCredentials &previous_creds) {
+	if (!CredentialRefreshEnabled(context)) {
+		return false;
+	}
+	auto secret_type = SecretTypeForPath(path);
+	if (secret_type.empty()) {
+		return false;
+	}
+
+	lock_guard<mutex> refresh_guard(delta_secret_refresh_mutex);
+	auto &secret_manager = SecretManager::Get(context);
+	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
+	auto match = secret_manager.LookupSecret(transaction, path, secret_type);
+	if (!match.HasMatch()) {
+		return false;
+	}
+
+	const auto &current_kv = dynamic_cast<const KeyValueSecret &>(*match.secret_entry->secret);
+	if (ExtractSecretCredentials(current_kv) != previous_creds) {
+		return true;
+	}
+
+	auto refreshed = TryRefreshSecretEntry(context, *match.secret_entry);
+	if (!refreshed) {
+		return false;
+	}
+	const auto &new_kv = dynamic_cast<const KeyValueSecret &>(*refreshed->secret);
+	return ExtractSecretCredentials(new_kv) != previous_creds;
+}
+
+static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const string &path,
+                                                  optional_ptr<DeltaSecretCredentials> out_credentials,
+                                                  bool allow_proactive_refresh) {
 	ffi::ExclusiveEngineBuilder *builder;
 
 	// For "regular" paths we early out with the default builder config
@@ -164,12 +320,41 @@ static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const 
 	auto &secret_manager = SecretManager::Get(context);
 	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
 	auto secret_match = secret_manager.LookupSecret(transaction, path, secret_type);
+	// Proactively refresh secrets whose stored expiration_epoch_ms is past or within the margin.
+	if (allow_proactive_refresh && secret_match.HasMatch() && CredentialRefreshEnabled(context)) {
+		const auto &initial_kv = dynamic_cast<const KeyValueSecret &>(*secret_match.secret_entry->secret);
+		if (IsSecretExpiringSoon(initial_kv)) {
+			lock_guard<mutex> refresh_guard(delta_secret_refresh_mutex);
+			auto latest_match = secret_manager.LookupSecret(transaction, path, secret_type);
+			if (latest_match.HasMatch()) {
+				secret_match = std::move(latest_match);
+				const auto &latest_kv = dynamic_cast<const KeyValueSecret &>(*secret_match.secret_entry->secret);
+				if (IsSecretExpiringSoon(latest_kv)) {
+					try {
+						auto refreshed = TryRefreshSecretEntry(context, *secret_match.secret_entry);
+						if (refreshed) {
+							secret_match.secret_entry = std::move(refreshed);
+						}
+					} catch (std::exception &ex) {
+						DUCKDB_LOG_INTERNAL(context, "delta.SecretRefresh", LogLevel::LOG_WARNING,
+						                    "Proactive refresh failed for secret '%s': %s",
+						                    secret_match.secret_entry->secret->GetName(), ex.what());
+					}
+				}
+			}
+		}
+	}
 	// One reader over the matched secret, shared by the scheme decision below and the option mapping after it
 	optional_ptr<const KeyValueSecret> matched_secret;
 	unique_ptr<KeyValueSecretReader> matched_secret_reader;
 	if (secret_match.HasMatch()) {
 		matched_secret = &dynamic_cast<const KeyValueSecret &>(*secret_match.secret_entry->secret);
 		matched_secret_reader = make_uniq<KeyValueSecretReader>(*matched_secret, *context.client_data->file_opener);
+		if (out_credentials) {
+			*out_credentials = ExtractSecretCredentials(*matched_secret);
+		}
+	} else if (out_credentials) {
+		*out_credentials = DeltaSecretCredentials();
 	}
 
 	// A GCS bearer token only reaches object_store's native GCS store; the S3-compatible endpoint
@@ -406,8 +591,10 @@ static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const 
 	return builder;
 }
 
-KernelExternEngine CreateDeltaEngine(ClientContext &context, const string &path) {
-	auto interface_builder = CreateBuilder(context, path);
+KernelExternEngine CreateDeltaEngine(ClientContext &context, const string &path,
+                                     optional_ptr<DeltaSecretCredentials> out_credentials,
+                                     bool allow_proactive_refresh) {
+	auto interface_builder = CreateBuilder(context, path, out_credentials, allow_proactive_refresh);
 	ffi::SharedExternEngine *engine;
 	auto res = KernelUtils::TryUnpackResult(ffi::builder_build(interface_builder), engine);
 	if (res.HasError()) {
@@ -855,41 +1042,68 @@ void DeltaMultiFileList::Bind(vector<LogicalType> &return_types, vector<Identifi
 }
 
 OpenFileInfo DeltaMultiFileList::GetFileInternal(idx_t i) const {
-	EnsureScanInitialized();
-
 	// We already have this file
-	if (i < resolved_files.size()) {
+	if (initialized_scan && i < resolved_files.size()) {
 		return resolved_files[i];
 	}
 
-	if (files_exhausted) {
-		return OpenFileInfo();
+	const bool had_resolved_files = !resolved_files.empty();
+	for (int attempt = 0; attempt < 2; attempt++) {
+		try {
+			EnsureScanInitialized();
+
+			if (i < resolved_files.size()) {
+				return resolved_files[i];
+			}
+
+			if (files_exhausted) {
+				return OpenFileInfo();
+			}
+
+			ScanDataCallBack callback_context(*this);
+
+			while (i >= resolved_files.size()) {
+				auto have_scan_data_res =
+				    ffi::scan_metadata_next(scan_data_iterator.get(), &callback_context, ScanDataCallBack::VisitData);
+
+				if (callback_context.error.HasError()) {
+					callback_context.error.Throw();
+				}
+
+				bool have_scan_data;
+				auto scan_data_res = KernelUtils::TryUnpackResult<bool>(have_scan_data_res, have_scan_data);
+				if (scan_data_res.HasError()) {
+					throw IOException("Failed to unpack scan data from kernel: %s", scan_data_res.RawMessage());
+				}
+
+				// kernel has indicated that we have no more data to scan
+				if (!have_scan_data) {
+					files_exhausted = true;
+					return OpenFileInfo();
+				}
+			}
+
+			return resolved_files[i];
+		} catch (const Exception &e) {
+			if (attempt == 0 && !had_resolved_files && !client_ctx.expired() && IsDeltaAuthRefreshError(e.what())) {
+				auto client_ctx_shared = client_ctx.lock();
+				if (client_ctx_shared && TryRefreshDeltaSecret(*client_ctx_shared, paths[0].path, engine_credentials)) {
+					extern_engine = CreateDeltaEngine(*client_ctx_shared, paths[0].path, &engine_credentials, false);
+					initialized_scan = false;
+					scan = KernelScan();
+					scan_data_iterator = KernelScanDataIterator();
+					partitions.clear();
+					partition_ids.clear();
+					resolved_files.clear();
+					metadata.clear();
+					files_exhausted = false;
+					continue;
+				}
+			}
+			throw;
+		}
 	}
-
-	ScanDataCallBack callback_context(*this);
-
-	while (i >= resolved_files.size()) {
-		auto have_scan_data_res =
-		    ffi::scan_metadata_next(scan_data_iterator.get(), &callback_context, ScanDataCallBack::VisitData);
-
-		if (callback_context.error.HasError()) {
-			callback_context.error.Throw();
-		}
-
-		bool have_scan_data;
-		auto scan_data_res = KernelUtils::TryUnpackResult<bool>(have_scan_data_res, have_scan_data);
-		if (scan_data_res.HasError()) {
-			throw IOException("Failed to unpack scan data from kernel: %s", scan_data_res.RawMessage());
-		}
-
-		// kernel has indicated that we have no more data to scan
-		if (!have_scan_data) {
-			files_exhausted = true;
-			return OpenFileInfo();
-		}
-	}
-
-	return resolved_files[i];
+	return OpenFileInfo();
 }
 
 idx_t DeltaMultiFileList::GetTotalFileCountInternal() const {
@@ -1021,29 +1235,44 @@ void DeltaMultiFileList::InitializeSnapshot() const {
 	D_ASSERT(!client_ctx.expired());
 	auto client_ctx_shared = client_ctx.lock();
 	auto path_slice = KernelUtils::ToDeltaString(paths[0].path);
+	const bool had_snapshot = (snapshot != nullptr);
 
-	extern_engine = CreateDeltaEngine(*client_ctx_shared, paths[0].path);
+	for (int attempt = 0; attempt < 2; attempt++) {
+		extern_engine =
+		    CreateDeltaEngine(*client_ctx_shared, paths[0].path, &engine_credentials, attempt == 0);
+		try {
+			if (!snapshot && has_requested_timestamp) {
+				version = ResolveTimestamp(*client_ctx_shared, path_slice, requested_timestamp_ms);
+			}
 
-	if (!snapshot && has_requested_timestamp) {
-		version = ResolveTimestamp(*client_ctx_shared, path_slice, requested_timestamp_ms);
-	}
+			if (!snapshot) {
+				bool using_incremental = false;
+				auto builder = CreateSnapshotBuilder(path_slice, version, using_incremental);
 
-	if (!snapshot) {
-		bool using_incremental = false;
-		auto builder = CreateSnapshotBuilder(path_slice, version, using_incremental);
+				DUCKDB_LOG_INTERNAL(*client_ctx_shared, "delta.DeltaMultiFileList", LogLevel::LOG_DEBUG,
+				                    "Loading snapshot for '%s': version=%s, log_tail=%s, incremental=%s",
+				                    string(path_slice.ptr, path_slice.len),
+				                    version == DConstants::INVALID_INDEX ? "HEAD" : to_string(version),
+				                    delta_log_path ? "true" : "false", using_incremental ? "true" : "false");
+				snapshot = make_shared_ptr<SharedKernelSnapshot>(BuildSnapshot(builder));
 
-		DUCKDB_LOG_INTERNAL(*client_ctx_shared, "delta.DeltaMultiFileList", LogLevel::LOG_DEBUG,
-		                    "Loading snapshot for '%s': version=%s, log_tail=%s, incremental=%s",
-		                    string(path_slice.ptr, path_slice.len),
-		                    version == DConstants::INVALID_INDEX ? "HEAD" : to_string(version),
-		                    delta_log_path ? "true" : "false", using_incremental ? "true" : "false");
-		snapshot = make_shared_ptr<SharedKernelSnapshot>(BuildSnapshot(builder));
-
-		auto snapshot_ref = snapshot->GetLockingRef();
-		if (version == DConstants::INVALID_INDEX) {
-			this->version = ffi::version(snapshot_ref.GetPtr());
-		} else if (ffi::version(snapshot_ref.GetPtr()) != version) {
-			throw InvalidInputException("Snapshot version does not match requested version");
+				auto snapshot_ref = snapshot->GetLockingRef();
+				if (version == DConstants::INVALID_INDEX) {
+					this->version = ffi::version(snapshot_ref.GetPtr());
+				} else if (ffi::version(snapshot_ref.GetPtr()) != version) {
+					throw InvalidInputException("Snapshot version does not match requested version");
+				}
+			}
+			break;
+		} catch (const Exception &e) {
+			if (attempt == 0 && IsDeltaAuthRefreshError(e.what()) &&
+			    TryRefreshDeltaSecret(*client_ctx_shared, paths[0].path, engine_credentials)) {
+				if (!had_snapshot) {
+					snapshot = nullptr;
+				}
+				continue;
+			}
+			throw;
 		}
 	}
 
