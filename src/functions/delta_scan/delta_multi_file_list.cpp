@@ -1238,8 +1238,7 @@ void DeltaMultiFileList::InitializeSnapshot() const {
 	const bool had_snapshot = (snapshot != nullptr);
 
 	for (int attempt = 0; attempt < 2; attempt++) {
-		extern_engine =
-		    CreateDeltaEngine(*client_ctx_shared, paths[0].path, &engine_credentials, attempt == 0);
+		extern_engine = CreateDeltaEngine(*client_ctx_shared, paths[0].path, &engine_credentials, attempt == 0);
 		try {
 			if (!snapshot && has_requested_timestamp) {
 				version = ResolveTimestamp(*client_ctx_shared, path_slice, requested_timestamp_ms);
